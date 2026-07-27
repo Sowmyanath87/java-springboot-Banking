@@ -1,0 +1,268 @@
+stages:
+  - build
+  - push
+  - deploy-dev
+  - deploy-prod
+
+variables:
+  DOCKER_DRIVER: overlay2
+  DOCKER_TLS_CERTDIR: "/certs"
+  IMAGE_NAME: internet-banking-user-service
+  IMAGE_TAG: latest
+  PROJECT_PATH: .
+
+#################################
+# BUILD STAGE
+#################################
+build:
+  stage: build
+  image: docker:latest
+  services:
+    - docker:dind
+  variables:
+    DOCKER_TLS_CERTDIR: ""
+  script:
+    - echo "Building Docker image..."
+    - docker build -t $IMAGE_NAME:$IMAGE_TAG .
+    - docker build -t $IMAGE_NAME:$CI_COMMIT_SHA .
+    - docker save $IMAGE_NAME:$IMAGE_TAG > image.tar
+    - docker save $IMAGE_NAME:$CI_COMMIT_SHA > image-sha.tar
+  artifacts:
+    paths:
+      - image.tar
+      - image-sha.tar
+    expire_in: 2 hours
+  only:
+    - main
+    - develop
+  timeout: 3h
+  retry:
+    max: 2
+
+#################################
+# PUSH IMAGE TO REGISTRY
+#################################
+docker-push:
+  stage: push
+  image: docker:latest
+  services:
+    - docker:dind
+  variables:
+    DOCKER_TLS_CERTDIR: ""
+  before_script:
+    - echo "Logging in to Docker Hub..."
+    - echo $DOCKER_PASSWORD | docker login -u $DOCKER_USERNAME --password-stdin
+  script:
+    - echo "Loading Docker images..."
+    - docker load < image.tar
+    - docker load < image-sha.tar
+    - echo "Tagging images..."
+    - docker tag $IMAGE_NAME:$IMAGE_TAG $CI_REGISTRY_IMAGE/$IMAGE_NAME:$IMAGE_TAG
+    - docker tag $IMAGE_NAME:$CI_COMMIT_SHA $CI_REGISTRY_IMAGE/$IMAGE_NAME:$CI_COMMIT_SHA
+    - docker tag $IMAGE_NAME:$IMAGE_TAG $CI_REGISTRY_IMAGE/$IMAGE_NAME:v$CI_COMMIT_SHORT_SHA
+    - echo "Pushing to registry..."
+    - docker push $CI_REGISTRY_IMAGE/$IMAGE_NAME:$IMAGE_TAG
+    - docker push $CI_REGISTRY_IMAGE/$IMAGE_NAME:$CI_COMMIT_SHA
+    - docker push $CI_REGISTRY_IMAGE/$IMAGE_NAME:v$CI_COMMIT_SHORT_SHA
+    - echo "Logging out..."
+    - docker logout
+  after_script:
+    - docker logout || true
+  dependencies:
+    - build
+  only:
+    - main
+    - develop
+  timeout: 1h
+  retry:
+    max: 2
+
+#################################
+# DEPLOY TO DEV KUBERNETES
+#################################
+deploy-dev:
+  stage: deploy-dev
+  image: bitnami/kubectl:latest
+  entrypoint: [""]
+  
+  before_script:
+    - kubectl version --client
+  
+  script:
+    - echo "Deploying to DEV Kubernetes cluster..."
+    
+    # Create kubeconfig from GitLab variable
+    - mkdir -p $HOME/.kube
+    - echo $KUBE_CONFIG_DEV | base64 -d > $HOME/.kube/config
+    - chmod 600 $HOME/.kube/config
+    
+    # Verify connection
+    - echo "Checking Kubernetes connection..."
+    - kubectl cluster-info
+    - kubectl get nodes
+    
+    # Create namespace if it doesn't exist
+    - echo "Creating dev namespace..."
+    - kubectl create namespace dev --dry-run=client -o yaml | kubectl apply -f -
+    
+    # Create image pull secret
+    - echo "Creating image pull secret..."
+    - kubectl create secret docker-registry regcred 
+        --docker-server=$CI_REGISTRY 
+        --docker-username=$CI_REGISTRY_USER 
+        --docker-password=$CI_REGISTRY_PASSWORD 
+        --docker-email=user@example.com 
+        -n dev 
+        --dry-run=client -o yaml | kubectl apply -f -
+    
+    # Deploy application
+    - echo "Deploying internet-banking-user-service to DEV..."
+    - kubectl set image deployment/internet-banking-user-service 
+        app=$CI_REGISTRY_IMAGE/$IMAGE_NAME:$IMAGE_TAG 
+        -n dev 
+        --record || kubectl create deployment internet-banking-user-service 
+        --image=$CI_REGISTRY_IMAGE/$IMAGE_NAME:$IMAGE_TAG 
+        -n dev
+    
+    # Wait for rollout
+    - echo "Waiting for deployment to be ready..."
+    - kubectl rollout status deployment/internet-banking-user-service -n dev --timeout=5m
+    
+    # Show deployment status
+    - echo "DEV Deployment Status:"
+    - kubectl get deployment internet-banking-user-service -n dev
+    - kubectl get pods -n dev -l app=internet-banking-user-service
+    - kubectl get svc -n dev
+    
+  environment:
+    name: dev
+    kubernetes:
+      namespace: dev
+    url: http://internet-banking-user-service.dev.svc.cluster.local:8080
+    deployment_tier: development
+    
+  only:
+    - main
+  when: manual
+  timeout: 30m
+
+#################################
+# DEPLOY TO PROD KUBERNETES
+#################################
+deploy-prod:
+  stage: deploy-prod
+  image: bitnami/kubectl:latest
+  entrypoint: [""]
+  
+  before_script:
+    - kubectl version --client
+  
+  script:
+    - echo "Deploying to PROD Kubernetes cluster..."
+    
+    # Create kubeconfig from GitLab variable
+    - mkdir -p $HOME/.kube
+    - echo $KUBE_CONFIG_PROD | base64 -d > $HOME/.kube/config
+    - chmod 600 $HOME/.kube/config
+    
+    # Verify connection
+    - echo "Checking Kubernetes connection..."
+    - kubectl cluster-info
+    - kubectl get nodes
+    
+    # Create namespace if it doesn't exist
+    - echo "Creating prod namespace..."
+    - kubectl create namespace prod --dry-run=client -o yaml | kubectl apply -f -
+    
+    # Create image pull secret
+    - echo "Creating image pull secret..."
+    - kubectl create secret docker-registry regcred 
+        --docker-server=$CI_REGISTRY 
+        --docker-username=$CI_REGISTRY_USER 
+        --docker-password=$CI_REGISTRY_PASSWORD 
+        --docker-email=user@example.com 
+        -n prod 
+        --dry-run=client -o yaml | kubectl apply -f -
+    
+    # Deploy application
+    - echo "Deploying internet-banking-user-service to PROD..."
+    - kubectl set image deployment/internet-banking-user-service 
+        app=$CI_REGISTRY_IMAGE/$IMAGE_NAME:$IMAGE_TAG 
+        -n prod 
+        --record || kubectl create deployment internet-banking-user-service 
+        --image=$CI_REGISTRY_IMAGE/$IMAGE_NAME:$IMAGE_TAG 
+        -n prod
+    
+    # Wait for rollout
+    - echo "Waiting for deployment to be ready..."
+    - kubectl rollout status deployment/internet-banking-user-service -n prod --timeout=5m
+    
+    # Show deployment status
+    - echo "PROD Deployment Status:"
+    - kubectl get deployment internet-banking-user-service -n prod
+    - kubectl get pods -n prod -l app=internet-banking-user-service
+    - kubectl get svc -n prod
+    
+  environment:
+    name: prod
+    kubernetes:
+      namespace: prod
+    url: http://internet-banking-user-service.prod.svc.cluster.local:8080
+    deployment_tier: production
+    
+  only:
+    - main
+  when: manual
+  timeout: 30m
+
+#################################
+# ROLLBACK DEV
+#################################
+rollback-dev:
+  stage: deploy-dev
+  image: bitnami/kubectl:latest
+  entrypoint: [""]
+  
+  script:
+    - echo "Rolling back DEV deployment..."
+    - mkdir -p $HOME/.kube
+    - echo $KUBE_CONFIG_DEV | base64 -d > $HOME/.kube/config
+    - chmod 600 $HOME/.kube/config
+    - kubectl rollout undo deployment/internet-banking-user-service -n dev
+    - kubectl rollout status deployment/internet-banking-user-service -n dev --timeout=5m
+    - echo "DEV Rollback completed"
+    
+  environment:
+    name: dev
+    kubernetes:
+      namespace: dev
+      
+  only:
+    - main
+  when: manual
+
+#################################
+# ROLLBACK PROD
+#################################
+rollback-prod:
+  stage: deploy-prod
+  image: bitnami/kubectl:latest
+  entrypoint: [""]
+  
+  script:
+    - echo "Rolling back PROD deployment..."
+    - mkdir -p $HOME/.kube
+    - echo $KUBE_CONFIG_PROD | base64 -d > $HOME/.kube/config
+    - chmod 600 $HOME/.kube/config
+    - kubectl rollout undo deployment/internet-banking-user-service -n prod
+    - kubectl rollout status deployment/internet-banking-user-service -n prod --timeout=5m
+    - echo "PROD Rollback completed"
+    
+  environment:
+    name: prod
+    kubernetes:
+      namespace: prod
+      
+  only:
+    - main
+  when: manual
